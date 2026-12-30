@@ -97,7 +97,7 @@ class DetectionConfig:
     ssh_brute_window_seconds: int = 300
     http_scan_threshold: int = 20
     http_scan_window_seconds: int = 60
-    portscan_threshold: int = 2        # distinct ports to trigger detection (2 = more sensitive to internet scanners)
+    portscan_threshold: int = 3        # distinct ports to trigger detection
     portscan_window_seconds: int = 300  # time window for port scan detection
 
 

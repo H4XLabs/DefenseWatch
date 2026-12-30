@@ -41,6 +41,12 @@ class TestParseHTTPLine:
         assert "sqli" in event.attack_types
         assert event.severity == "critical"
 
+    def test_encoded_quote_alone_is_not_sqli(self):
+        event = parse_http_line(self._make_line(path="/search?q=Bob%27s"))
+        assert event is not None
+        assert "sqli" not in event.attack_types
+        assert event.attack_types == []
+
     def test_method_anomaly(self):
         event = parse_http_line(self._make_line(method="PROPFIND", path="/"))
         assert event is not None
@@ -98,6 +104,12 @@ class TestDetectAttacks:
         assert types == []
         assert sev is None
 
+    def test_common_observability_paths_are_not_attacks_by_themselves(self):
+        for path in ("/status", "/metrics", "/debug", "/swagger", "/api-docs"):
+            types, sev = detect_attacks(path)
+            assert types == []
+            assert sev is None
+
 
 class TestDetectScanner:
     def test_known_scanners(self):
@@ -122,6 +134,18 @@ class TestHTTPScanTracker:
         for i in range(4):
             tracker.track("1.2.3.4", 404, 1000.0 + i)
         assert tracker.track("1.2.3.4", 404, 1005.0) is True
+
+    def test_alert_has_window_cooldown(self):
+        config = DetectionConfig(http_scan_threshold=3, http_scan_window_seconds=60)
+        tracker = HTTPScanTracker(config)
+        assert tracker.track("1.2.3.4", 404, 1000.0) is False
+        assert tracker.track("1.2.3.4", 404, 1001.0) is False
+        assert tracker.track("1.2.3.4", 404, 1002.0) is True
+        assert tracker.track("1.2.3.4", 404, 1003.0) is False
+        assert tracker.track("1.2.3.4", 404, 1061.0) is False
+        assert tracker.track("1.2.3.4", 404, 1062.0) is False
+        assert tracker.track("1.2.3.4", 404, 1063.0) is False
+        assert tracker.track("1.2.3.4", 404, 1064.0) is True
 
     def test_ignores_non_404(self):
         config = DetectionConfig(http_scan_threshold=5, http_scan_window_seconds=60)

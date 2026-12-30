@@ -19,6 +19,7 @@ from defensewatch.database import get_db
 from defensewatch.broadcast import ConnectionManager
 from defensewatch.config import DetectionConfig
 from defensewatch.notifications import Notifier
+from defensewatch.dedup import get_deduplicator
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +155,45 @@ async def _store_portscan(ps, manager: ConnectionManager, notifier: Notifier | N
         logger.error(f"Error storing port scan event: {e}")
 
 
+async def _bump_aggregated_event(table: str, row_id: int, timestamp: float) -> None:
+    db = get_db()
+    await db.execute(
+        f"UPDATE {table} SET event_count = event_count + 1, timestamp = ? WHERE id = ?",
+        (timestamp, row_id),
+    )
+    await db.commit()
+
+
+async def _bump_latest_ssh_event(event) -> bool:
+    db = get_db()
+    rows = await db.execute_fetchall(
+        """SELECT id FROM ssh_events
+           WHERE source_ip = ? AND event_type = ? AND COALESCE(username, '') = ?
+             AND COALESCE(service_port, 0) = ?
+           ORDER BY id DESC LIMIT 1""",
+        (event.source_ip, event.event_type, event.username or "", event.service_port or 0),
+    )
+    if not rows:
+        return False
+    await _bump_aggregated_event("ssh_events", rows[0][0], event.timestamp)
+    return True
+
+
+async def _bump_latest_http_event(event) -> bool:
+    db = get_db()
+    rows = await db.execute_fetchall(
+        """SELECT id FROM http_events
+           WHERE source_ip = ? AND COALESCE(method, '') = ? AND COALESCE(path, '') = ?
+             AND COALESCE(service_port, 0) = ?
+           ORDER BY id DESC LIMIT 1""",
+        (event.source_ip, event.method or "", event.path or "", event.service_port or 0),
+    )
+    if not rows:
+        return False
+    await _bump_aggregated_event("http_events", rows[0][0], event.timestamp)
+    return True
+
+
 class SSHLogHandler(LogHandler):
     def __init__(self, file_path: str, loop: asyncio.AbstractEventLoop,
                  manager: ConnectionManager, detection: DetectionConfig,
@@ -189,14 +229,40 @@ class SSHLogHandler(LogHandler):
     async def _store_and_broadcast(self, event):
         try:
             db = get_db()
+            dedup = get_deduplicator()
+            if dedup:
+                event_data = {
+                    "id": getattr(event, "id", None),
+                    "source_ip": event.source_ip,
+                    "event_type": event.event_type,
+                    "username": event.username,
+                    "service_port": event.service_port,
+                }
+                dedup_result = dedup.track_ssh(
+                    event.source_ip,
+                    event.event_type,
+                    event.username,
+                    event.service_port,
+                    event_data,
+                    event.timestamp,
+                )
+                if dedup_result is None and event_data.get("id"):
+                    await _bump_aggregated_event("ssh_events", event_data["id"], event.timestamp)
+                    return
+                if dedup_result is None and await _bump_latest_ssh_event(event):
+                    return
+                event.event_count = dedup_result.get("event_count", 1) if dedup_result else 1
+
             cursor = await db.execute(
                 """INSERT INTO ssh_events (timestamp, event_type, username, source_ip, source_port,
-                   auth_method, hostname, pid, raw_line, service_port) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                   auth_method, hostname, pid, raw_line, service_port, event_count) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (event.timestamp, event.event_type, event.username, event.source_ip,
                  event.source_port, event.auth_method, event.hostname, event.pid,
-                 event.raw_line, event.service_port)
+                 event.raw_line, event.service_port, event.event_count)
             )
             event.id = cursor.lastrowid
+            if dedup and dedup_result is not None:
+                dedup_result["id"] = event.id
             await db.commit()
 
             await self.manager.broadcast("ssh_event", {
@@ -355,19 +421,45 @@ class HTTPLogHandler(LogHandler):
     async def _store_and_broadcast(self, event):
         try:
             db = get_db()
+            dedup = get_deduplicator()
+            if dedup:
+                event_data = {
+                    "id": getattr(event, "id", None),
+                    "source_ip": event.source_ip,
+                    "method": event.method,
+                    "path": event.path,
+                    "service_port": event.service_port,
+                }
+                dedup_result = dedup.track_http(
+                    event.source_ip,
+                    event.method,
+                    event.path,
+                    event.service_port,
+                    event_data,
+                    event.timestamp,
+                )
+                if dedup_result is None and event_data.get("id"):
+                    await _bump_aggregated_event("http_events", event_data["id"], event.timestamp)
+                    return
+                if dedup_result is None and await _bump_latest_http_event(event):
+                    return
+                event.event_count = dedup_result.get("event_count", 1) if dedup_result else 1
+
             cursor = await db.execute(
                 """INSERT INTO http_events (timestamp, source_ip, method, path, http_version,
                    status_code, response_bytes, referer, user_agent, vhost,
-                   attack_types, scanner_name, severity, raw_line, service_port, ua_class)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   attack_types, scanner_name, severity, raw_line, service_port, ua_class, event_count)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (event.timestamp, event.source_ip, event.method, event.path,
                  event.http_version, event.status_code, event.response_bytes,
                  event.referer, event.user_agent, event.vhost,
                  json.dumps(event.attack_types), event.scanner_name,
                  event.severity, event.raw_line, event.service_port,
-                 getattr(event, 'ua_class', ''))
+                 getattr(event, 'ua_class', ''), event.event_count)
             )
             event.id = cursor.lastrowid
+            if dedup and dedup_result is not None:
+                dedup_result["id"] = event.id
             await db.commit()
 
             await self.manager.broadcast("http_event", {

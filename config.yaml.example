@@ -35,8 +35,8 @@ detection:
   http_scan_window_seconds: 60
   # Port scan detection: triggers when an IP hits N distinct service ports within the time window
   # Note: Shodan/Censys typically scan single ports, so they're detected via scanner fingerprints instead
-  # Set to 2 for moderate sensitivity, or 1 to log all connection attempts (can be noisy)
-  portscan_threshold: 2
+  # Set to 3 to reduce false positives, or 2 for more sensitive internet-scan detection
+  portscan_threshold: 3
   portscan_window_seconds: 300
 
 geoip:

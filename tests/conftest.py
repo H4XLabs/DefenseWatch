@@ -2,8 +2,9 @@ import asyncio
 import pytest
 import aiosqlite
 from unittest.mock import AsyncMock, MagicMock
-from defensewatch.config import AppConfig, DetectionConfig
+from defensewatch.config import AppConfig, DedupConfig, DetectionConfig
 from defensewatch.broadcast import ConnectionManager
+from defensewatch.dedup import set_dedup_config
 import defensewatch.database as db_module
 
 
@@ -31,8 +32,10 @@ def mock_manager():
 
 @pytest.fixture
 async def test_db(tmp_path):
+    set_dedup_config(DedupConfig(enabled=False))
     config = AppConfig()
     config.database.path = str(tmp_path / "test.db")
     conn = await db_module.init_db(config)
     yield conn
     await db_module.close_db()
+    set_dedup_config(DedupConfig(enabled=False))

@@ -32,7 +32,7 @@ _SCANNERS = {
 
 _ATTACK_PATTERNS: list[tuple[str, re.Pattern, str]] = [
     # Critical
-    ('sqli', re.compile(r'(?:union\s+select|or\s+1\s*=\s*1|and\s+1\s*=\s*1|select\s+.*\s+from|insert\s+into|drop\s+table|;\s*select|%27|\'.*(?:or|and|union|select))', re.I), 'critical'),
+    ('sqli', re.compile(r'(?:union(?:\s|%20|%09|/\*.*?\*/)+select|(?:or|and)(?:\s|%20|%09)+1\s*=\s*1|select(?:\s|%20|%09)+.*(?:\s|%20|%09)+from|insert(?:\s|%20|%09)+into|drop(?:\s|%20|%09)+table|;\s*select|(?:%27|\').*(?:or|and|union|select))', re.I), 'critical'),
     ('webshell', re.compile(r'(?:eval\s*\(|base64_decode|system\s*\(|passthru|shell_exec|\.php\?cmd=|\.php\?c=|\.asp\?cmd=|backdoor|c99|r57)', re.I), 'critical'),
     ('log4shell', re.compile(r'\$\{jndi:', re.I), 'critical'),
 
@@ -44,10 +44,10 @@ _ATTACK_PATTERNS: list[tuple[str, re.Pattern, str]] = [
     # Medium
     ('cms_probe', re.compile(r'(?:wp-login|wp-admin|xmlrpc\.php|wp-content|wp-includes|/administrator|/joomla|/drupal|/magento)', re.I), 'medium'),
     ('ssrf', re.compile(r'(?:gopher://|dict://|file://|localhost|127\.0\.0\.1|169\.254\.169\.254|0x7f)', re.I), 'medium'),
-    ('actuator_probe', re.compile(r'(?:/actuator|/swagger|/api-docs|/metrics|/prometheus|/healthcheck|/debug|/trace|/info|/beans|/configprops)', re.I), 'medium'),
+    ('actuator_probe', re.compile(r'(?:/actuator|/prometheus|/trace|/beans|/configprops)', re.I), 'medium'),
 
     # Low
-    ('endpoint_enum', re.compile(r'(?:/admin|/phpmyadmin|/pma|/myadmin|/manager|/console|/solr|/jenkins|/\.bak|\.sql$|\.tar\.gz$|/backup|/dump|/test|/debug|/status|/server-status)', re.I), 'low'),
+    ('endpoint_enum', re.compile(r'(?:/admin|/phpmyadmin|/pma|/myadmin|/manager|/console|/solr|/jenkins|/\.bak|\.sql$|\.tar\.gz$|/backup|/dump|/server-status)', re.I), 'low'),
 ]
 
 # Suspicious HTTP methods
@@ -125,10 +125,15 @@ class HTTPScanTracker:
         self.threshold = config.http_scan_threshold
         self.window = config.http_scan_window_seconds
         self._404_attempts: dict[str, list[float]] = defaultdict(list)
+        self._alerted: dict[str, float] = {}
 
     def track(self, ip: str, status_code: int, timestamp: float) -> bool:
         """Track 404s per IP. Returns True if threshold exceeded (scan detected)."""
         if status_code != 404:
+            return False
+
+        last_alert = self._alerted.get(ip, 0.0)
+        if last_alert and (timestamp - last_alert) < self.window:
             return False
 
         attempts = self._404_attempts[ip]
@@ -137,7 +142,12 @@ class HTTPScanTracker:
         cutoff = timestamp - self.window
         self._404_attempts[ip] = [t for t in attempts if t >= cutoff]
 
-        return len(self._404_attempts[ip]) >= self.threshold
+        if len(self._404_attempts[ip]) >= self.threshold and (timestamp - last_alert) >= self.window:
+            self._alerted[ip] = timestamp
+            self._404_attempts[ip] = []
+            return True
+
+        return False
 
     def cleanup(self):
         now = time.time()
@@ -146,6 +156,9 @@ class HTTPScanTracker:
                  if not att or att[-1] < cutoff]
         for ip in stale:
             del self._404_attempts[ip]
+        stale_alerted = [ip for ip, t in self._alerted.items() if now - t >= self.window]
+        for ip in stale_alerted:
+            del self._alerted[ip]
 
 
 def parse_http_line(line: str, vhost: str | None = None) -> HTTPEvent | None:
